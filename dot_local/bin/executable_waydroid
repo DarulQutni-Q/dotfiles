@@ -1,0 +1,14 @@
+#!/bin/sh
+# Ensure system python and system libraries take precedence for Waydroid
+export PATH="/usr/bin:/usr/sbin:$PATH"
+
+exec /usr/bin/python3 -c "
+import sys, os
+sys.path.insert(0, '/usr/lib/waydroid')
+import tools.services.notification_manager as nm
+nm.start = lambda *args, **kwargs: None
+import tools
+os.umask(0o0022)
+sys.argv = ['waydroid'] + sys.argv[1:]
+sys.exit(tools.main())
+" "$@"

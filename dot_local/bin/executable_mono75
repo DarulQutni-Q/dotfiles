@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runner for VortexSeries MONO 75 Keyboard Configuration Software
+set -e
+
+export WINEPREFIX="${HOME}/.local/share/mono75/wineprefix"
+export WINEDEBUG="-all"
+export WINEDLLOVERRIDES="mscoree,mshtml="
+
+APP_DIR="${WINEPREFIX}/drive_c/mono75app"
+
+if [ ! -d "${APP_DIR}" ]; then
+    echo "Error: MONO 75 application directory not found at ${APP_DIR}" >&2
+    exit 1
+fi
+
+cd "${APP_DIR}"
+exec wine "C:\\mono75app\\DeviceDriver.exe" "$@"

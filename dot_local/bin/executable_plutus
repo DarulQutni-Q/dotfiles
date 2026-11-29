@@ -1,0 +1,2271 @@
+#!/usr/bin/env python3
+
+import argparse
+import configparser
+import csv
+import difflib
+import locale
+import os
+import random
+import re
+import string
+import sys
+import textwrap
+import time
+import traceback
+from datetime import datetime
+from decimal import Decimal
+from io import StringIO
+from itertools import tee
+from subprocess import PIPE, Popen
+
+try:
+    locale.setlocale(locale.LC_ALL, "")
+    locale_success = True
+
+    # Do a quick parse check to see if we can convert a number, this will fail
+    # if the locale is set to C or C.UTF-8 so we can use the fallback.
+    locale.currency(1.0, grouping=True)
+except (locale.Error, ValueError):
+    locale_success = False
+
+config = configparser.ConfigParser()
+
+# ANSI escape codes for color.
+COLOR_RED = "\033[31m"
+COLOR_GREEN = "\033[32m"
+COLOR_YELLOW = "\033[32m"
+COLOR_BLUE = "\033[34m"
+COLOR_MAGENTA = "\033[35m"
+COLOR_CYAN = "\033[36m"
+COLOR_RESET = "\033[0m"
+
+SCRIPT_PATH = sys.argv[0]
+SCRIPT_NAME = os.path.basename(f"{SCRIPT_PATH.replace('./', '')}")
+SCRIPT_VERSION = "0.7.3"
+
+if os.getenv("PLUTUS_CONFIG"):
+    if os.sep in os.getenv("PLUTUS_CONFIG"):
+        SCRIPT_CONFIG_DIR = os.path.dirname(os.getenv("PLUTUS_CONFIG"))
+    else:
+        SCRIPT_CONFIG_DIR = os.getcwd()
+    SCRIPT_CONFIG = os.getenv("PLUTUS_CONFIG")
+else:
+    SCRIPT_CONFIG_DIR = f"{os.getenv('XDG_CONFIG_HOME', os.path.expanduser('~/.config'))}/{SCRIPT_NAME}"  # noqa: E501
+    SCRIPT_CONFIG = f"{SCRIPT_CONFIG_DIR}/config.ini"
+
+CONFIG_DEFAULTS = {
+    "Settings": {
+        "default_profile": "/path/to/your/config.ini",
+        "format_amounts": True,
+        "format_negatives_with_parentheses": False,
+        "tax_quarter_q1": "01|02|03",
+        "tax_quarter_q2": "04|05",
+        "tax_quarter_q3": "06|07|08",
+        "tax_quarter_q4": "09|10|11|12",
+        "lint_income_words": "income,refund",
+        "lint_expense_words": "expense",
+    },
+    "Aliases": {},
+}
+CONFIG_INFO_TEMPLATE = f"{SCRIPT_CONFIG_DIR}/info_template.txt"
+
+DEFAULT_PROFILE = f"{os.path.expanduser('~')}/business/{SCRIPT_NAME}.csv"
+DEMO_PROFILE = f"/tmp/{SCRIPT_NAME}.csv"
+
+CSV_HEADERS = "Date,Category,Amount,Method,Description,Notes"
+CSV_COLUMN_INDEX = {
+    "date": 0,
+    "category": 1,
+    "amount": 2,
+    "method": 3,
+    "description": 4,
+    "notes": 5,
+}
+CSV_ITEM_COUNT = len(CSV_COLUMN_INDEX.keys())
+
+REGEX_WHITESPACE = r"(^\s+.*|.*\s+$)"
+REGEX_DATE = r"^\d{4}-\d{2}-\d{2}$"
+REGEX_DATE_TAX_Q = r"^\^?\d{4}-q(1|2|3|4).*$"
+REGEX_CATEGORY = r"(:{2,}|^:|:$|,|'|\"|\\n)"
+REGEX_AMOUNT = r"^-?[0-9]*\.[0-9]{2}$"
+REGEX_METHOD = r"(,|'|:|\"|\\n)"
+
+
+# ----------------------------------------------------------------------------
+# Internal functions
+# ----------------------------------------------------------------------------
+
+
+def color_diff(diff):
+    colored_diff = []
+
+    for line in diff:
+        if line.startswith("---") or line.startswith("+++"):
+            # Labels.
+            colored_diff.append(line)
+        elif line.startswith("@@"):
+            # Hunk headers.
+            colored_diff.append(f"{COLOR_CYAN}{line}{COLOR_RESET}")
+        elif line.startswith("-"):
+            # Lines removed.
+            colored_diff.append(f"{COLOR_RED}{line}{COLOR_RESET}")
+        elif line.startswith("+"):
+            # Lines added.
+            colored_diff.append(f"{COLOR_GREEN}{line}{COLOR_RESET}")
+        else:
+            # Context lines (no color).
+            colored_diff.append(line)
+
+    # Preserve line breaks.
+    return "\n".join(colored_diff)
+
+
+def generate_diff(a, b, a_label="a", b_label="b"):
+    diff = difflib.unified_diff(
+        a.splitlines(),
+        b.splitlines(),
+        fromfile=a_label,
+        tofile=b_label,
+        lineterm="",  # Ensure no extra line breaks are added
+    )
+
+    return color_diff(diff)
+
+
+def parse_raw_csv_line(line):
+    # This was 99% written by ChatGPT, thanks AI!
+    fields = []
+    current_field = []
+    inside_quotes = False
+    length = len(line)
+
+    i = 0
+    while i < length:
+        char = line[i]
+
+        if char == '"':
+            # Handle escaped quote ("").
+            if inside_quotes and i + 1 < length and line[i + 1] == '"':
+                # Add the single opening quote to the current field.
+                current_field.append('"')
+
+                # Skip the next quote.
+                i += 1
+            else:
+                # Toggle inside_quotes flag.
+                inside_quotes = not inside_quotes
+
+                # Add the single closing quote to the current field.
+                current_field.append(char)
+        # Comma outside of quotes indicates end of the field.
+        elif char == "," and not inside_quotes:
+            fields.append("".join(current_field))
+            current_field = []
+        else:
+            # Append normal characters to the current field.
+            current_field.append(char)
+
+        i += 1
+
+    # Append the last field.
+    fields.append("".join(current_field))
+
+    return fields
+
+
+def display_log(type, color, line_number, label, item):
+    line_number_label = f" [{COLOR_CYAN}L{line_number}{COLOR_RESET}]"
+
+    if line_number is None:
+        line_number_label = ""
+
+    print(
+        f"{color}{type}{COLOR_RESET} [{COLOR_MAGENTA}{label}{COLOR_RESET}]{line_number_label}: {item}"  # noqa: E501
+    )
+
+    return None
+
+
+def display_error(line_number, label, item):
+    display_log("ERROR", COLOR_RED, line_number, label, item)
+
+
+def display_warning(line_number, label, item):
+    display_log("WARNING", COLOR_YELLOW, line_number, label, item)
+
+
+def help_show():
+    return f"""View your items in a number of different ways.
+
+Here's a few examples:
+
+# Filter items with any regex pattern.
+{SCRIPT_NAME} show 2025
+{SCRIPT_NAME} show 2025-q4
+{SCRIPT_NAME} show "Business Expenses:"
+{SCRIPT_NAME} show "plutus show "^2025-.*(Income|Business Expenses):"
+
+# Show your raw data straight from the CSV file.
+{SCRIPT_NAME} show 2025 --raw
+
+# Show aggregate stats grouped by a column with or without your items.
+{SCRIPT_NAME} show 2025 --summary [date|category|amount|method|description|notes]
+{SCRIPT_NAME} show 2025 --summary-with-items
+
+# Sort by a specific field in either direction (defaults to date).
+{SCRIPT_NAME} show 2025 --sort [date|category|amount|method|description|notes]
+{SCRIPT_NAME} show 2025 --sort amount
+{SCRIPT_NAME} show 2025 --sort amount-
+
+You can combine these flags however you see fit. If you start finding yourself
+using the same filters and flags a lot, you can create an alias to shorten it.
+"""  # noqa: E501
+
+
+def help_insert():
+    return "Insert a new item interactively."
+
+
+def help_edit():
+    return "Edit items in your favorite code editor."
+
+
+def help_lint():
+    return "Identify formatting issues."
+
+
+def help_info():
+    return f"""View examples, tips and templates.
+
+The --categories, --items and --lint-rules flags will provide information that
+you can use to help understand what each of those things are.
+
+You can store a custom template in: {CONFIG_INFO_TEMPLATE}
+
+This template can have whatever you want in there such as tax schedules, tax
+checklists or any notes that are immportant to you. View it with
+'{SCRIPT_NAME} info --template` or omit the flag to show everything.
+
+Edit your template by running: {SCRIPT_NAME} config --edit-info
+"""
+
+
+def help_demo():
+    return "Generate sample data and benchmarks."
+
+
+def help_config():
+    return f"""{SCRIPT_NAME.capitalize()} has a number of config files, here's your configured paths:
+
+Config directory    {SCRIPT_CONFIG_DIR}
+Config file path    {SCRIPT_CONFIG}
+Info template path  {CONFIG_INFO_TEMPLATE}
+
+You can customize your config file path with the PLUTUS_CONFIG environment
+variable such as running: PLUTUS_CONFIG=/tmp/plutus.ini {SCRIPT_NAME} show
+
+The config directory path is determined from your config file path and the
+info template path will always be relative to the config directory.
+"""  # noqa: E501
+
+
+def help_alias():
+    return f"""Aliases are similar to shell aliases, you can use them as shortcuts to run
+any command of your choosing. This includes {SCRIPT_NAME} commands or anything!
+
+Here's an example to generate a report which demonstrates a few features:
+
+---
+
+[Aliases]
+ibe = {SCRIPT_NAME} show "^$$.*(Income|Business Expenses):.*$$.*" --summary-with-items --sort category-
+
+---
+
+You can run it with '{SCRIPT_NAME} alias ibe [year] [filter]'
+
+Here is a breakdown on how it works:
+
+ibe     the name of the alias (it can be named anything, ibe = income and business expenses)
+{SCRIPT_NAME}  the program you want to run (it can be anything your shell can run)
+[rest]  the program's args as you would write them directly (redirecting and pipes work too)
+
+$$ is a special value, it is a variable. You can have more than one $$. Any
+args you pass into the alias when you call it will be swapped in order for
+each $$ like printf on the shell. This lets your alias support arguments.
+
+{SCRIPT_NAME.capitalize()} will detect how many variables your alias has and if you're missing
+them when you run the alias they will be replaced with empty strings.
+
+This lets you call the above alias in a few different ways, such as:
+
+{SCRIPT_NAME} alias ibe                # get all items
+{SCRIPT_NAME} alias ibe 2025-q4        # filtered by 2025-q4
+{SCRIPT_NAME} alias ibe 2025-q4 Zelle  # filtered by 2025-q4 and Zelle
+{SCRIPT_NAME} alias ibe "" Zelle       # filtered by Zelle
+
+If you want to use this alias, run '{SCRIPT_NAME} config --edit' to add it and then
+potentially adjust the income and expense category names to match yours."""  # noqa: E501
+
+
+def help_version():
+    return "Show this tool's version, also --version and -v are supported."
+
+
+def validate_config():
+    config_string = StringIO()
+    config_parser = configparser.ConfigParser()
+    config_parser["Settings"] = CONFIG_DEFAULTS["Settings"]
+    config_parser.write(config_string)
+
+    if "Settings" not in config:
+        print(
+            f"""{SCRIPT_CONFIG} is missing the [Settings] section
+
+Here is an example config file to copy from:
+
+---
+
+{config_string.getvalue()}---
+
+Please perform the following steps:
+
+1. Run '{SCRIPT_NAME} config --edit' to open your config file
+2. Add the [Settings] section and save the file"""
+        )
+        sys.exit(1)
+
+    user_settings = list(config.items("Settings"))
+    user_settings = sorted([item[0] for item in user_settings])
+    expected_settings = sorted(CONFIG_DEFAULTS["Settings"].keys())
+
+    diff_settings = list(set(expected_settings) - set(user_settings))
+
+    if user_settings != expected_settings:
+        print(
+            f"""{SCRIPT_CONFIG} is missing these settings:
+
+{diff_settings}
+
+This could have happened from 1 of 3 different events:
+
+- You upgraded to a newer version of {SCRIPT_NAME} which has new settings
+- You accidentally removed a setting
+- You have extra / unsupported settings in the [Settings] section
+
+In any case, it's no problem. Here's an example config to copy from:
+
+---
+
+{config_string.getvalue()}---
+
+Please perform the following steps to add the missing items:
+
+1. Copy the missing items to your clipboard
+2. Run '{SCRIPT_NAME} config --edit' to open your config file
+3. Paste in the missing items into the [Settings] section and save the file"""
+        )
+
+        sys.exit(1)
+
+    return None
+
+
+def sort_by_str_date(items):
+    return items.sort(key=lambda item: (item[0].isdigit(), item))
+
+
+def sort_by(items, column="date", summary=False):
+    columns_items = {
+        "date": 0,
+        "category": 1,
+        "amount": 2,
+        "method": 3,
+        "description": 4,
+        "notes": 5,
+        "items": 0,  # "items" is invalid for this so fallback to date.
+    }
+
+    columns_summary = {
+        "category": 0,
+        "amount": 1,
+        "items": 2,
+        "date": 0,  # "date" is invalid for this so fallback to category.
+    }
+
+    reverse = False
+    if column.endswith("-"):
+        reverse = True
+        column = column[:-1]
+
+    columns = columns_items
+    if summary:
+        columns = columns_summary
+
+    return sorted(
+        items, key=lambda item: (item[columns[column]], item), reverse=reverse
+    )
+
+
+def validate_sort_column(value):
+    value = value.strip().lower()
+
+    columns = [
+        "date",
+        "date-",
+        "category",
+        "category-",
+        "amount",
+        "amount-",
+        "method",
+        "method-",
+        "description",
+        "description-",
+        "notes",
+        "notes-",
+        "items",
+        "items-",
+    ]
+
+    if value not in columns:
+        msg = f"'{value}' must be: {', '.join(columns)}"
+        raise argparse.ArgumentTypeError(msg)
+
+    return value
+
+
+def validate_summary_column(value):
+    value = value.strip().lower()
+
+    if value not in CSV_COLUMN_INDEX:
+        msg = f"'{value}' must be: {CSV_HEADERS}"
+        raise argparse.ArgumentTypeError(msg)
+
+    return value
+
+
+def validate_item_count(value, line, raw_item):
+    if len(value) != CSV_ITEM_COUNT:
+        display_error(line, "FIELDS_COUNT_MISMATCH", raw_item)
+        # This one always exits early because the others won't work and
+        # will throw exceptions due to malformed items.
+        sys.exit(1)
+
+    return None
+
+
+def validate_whitespace(value, line, raw_item):
+    errors = 0
+
+    if re.match(REGEX_WHITESPACE, str(value)):
+        display_error(line, "WHITESPACE_MISMATCH", raw_item)
+        errors += 1
+
+    return errors
+
+
+def validate_date(value, line, raw_item):
+    errors = 0
+
+    # This will start failing in the year 10000, I'm ok with that.
+    if re.match(REGEX_DATE, value):
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            display_error(line, "DATE_MISMATCH", raw_item)
+            errors += 1
+    else:
+        if re.match(REGEX_DATE_TAX_Q, value):
+            pass
+        else:
+            display_error(line, "DATE_MISMATCH", raw_item)
+            errors += 1
+
+    return errors
+
+
+def validate_category(value, raw_value, line, raw_item):
+    errors = 0
+
+    if re.search(REGEX_CATEGORY, value):
+        display_error(line, "CATEGORY_MISMATCH", raw_item)
+        errors += 1
+    else:
+        if raw_value.startswith('"') and raw_value.endswith('"'):
+            pass
+        else:
+            display_error(line, "CATEGORY_MISMATCH", raw_item)
+            errors += 1
+
+    return errors
+
+
+def validate_amount(raw_value, line, raw_item):
+    errors = 0
+
+    if re.match(REGEX_AMOUNT, raw_value):
+        if raw_value.startswith('"') or raw_value.endswith('"'):
+            display_error(line, "AMOUNT_MISMATCH", raw_item)
+            errors += 1
+    else:
+        display_error(line, "AMOUNT_MISMATCH", raw_item)
+        errors += 1
+
+    return errors
+
+
+def lint_word_check(setting, category):
+    words = config.get("Settings", setting)
+    words = words.split(",")
+
+    for word in words:
+        word = word.strip()
+
+        if word.lower() in category.lower():
+            return True
+
+    return False
+
+
+def validate_amount_sign(category, raw_amount, line, raw_item):
+    warnings = 0
+
+    category = category.lower()
+
+    if lint_word_check("lint_income_words", category) and raw_amount[0] == "-":
+        display_warning(line, "INCOME_IS_NEGATIVE", raw_item)
+        warnings += 1
+    elif (
+        lint_word_check("lint_expense_words", category)
+        and raw_amount[0] != "-"
+    ):
+        display_warning(line, "EXPENSE_IS_POSITIVE", raw_item)
+        warnings += 1
+
+    return warnings
+
+
+def validate_method(value, raw_value, line, raw_item):
+    errors = 0
+
+    if re.search(REGEX_METHOD, value):
+        display_error(line, "METHOD_MISMATCH", raw_item)
+        errors += 1
+    else:
+        if raw_value.startswith('"') and raw_value.endswith('"'):
+            pass
+        else:
+            display_error(line, "METHOD_MISMATCH", raw_item)
+            errors += 1
+
+    return errors
+
+
+def validate_description(value, raw_value, line, raw_item):
+    errors = 0
+
+    if raw_value.startswith('"') and raw_value.endswith('"'):
+        return errors
+    else:
+        if not raw_value:
+            return errors
+
+        display_error(line, "DESCRIPTION_MISMATCH", raw_item)
+        errors += 1
+
+    return errors
+
+
+def validate_notes(value, raw_value, line, raw_item):
+    errors = 0
+
+    if raw_value.startswith('"') and raw_value.endswith('"'):
+        return errors
+    else:
+        if not raw_value:
+            return errors
+
+        display_error(line, "NOTES_MISMATCH", raw_item)
+        errors += 1
+
+    return errors
+
+
+def validate_sort_date(raw_items, raw_items_sorted):
+    errors = 0
+
+    diff = generate_diff(raw_items, raw_items_sorted, "yours", "expected")
+
+    if diff:
+        display_error(None, "SORT_BY_DATE_MISMATCH", "")
+        print(diff)
+        errors += 1
+
+    return errors
+
+
+def validate_unique(raw_items_sorted, raw_items_set, no_errors=False):
+    errors = 0
+
+    diff = generate_diff(raw_items_sorted, raw_items_set, "yours", "expected")
+
+    if diff:
+        display_error(None, "UNIQUENESS_MISMATCH", "")
+        print(diff)
+
+        if not no_errors:
+            errors += 1
+
+    return errors
+
+
+def run_demo_benchmark(n, categories):
+    output_file = f"{DEMO_PROFILE}-{n}"
+    items = []
+
+    methods = [
+        "Checking",
+        "FreedomCard",
+        "PayPal",
+        "SapphireCard",
+        "Stripe",
+        "Zelle",
+    ]
+
+    print()
+    print(f"[Generating {n} items]")
+
+    start_time = time.time()
+
+    for i in range(0, n):
+        year = f"{random.randint(1999, datetime.now().year)}"
+        month = f"{random.randint(1, 12):02d}"
+        day = f"{random.randint(1, 28):02d}"
+        date = f"{year}-{month}-{day}"
+
+        category = random.choice(categories)
+        amount = f"{random.uniform(1, 5000):.2f}"
+
+        if "expense" in category.lower():
+            amount = f"-{amount}"
+
+        method = random.choice(methods)
+        description = "".join(
+            random.choices(
+                string.ascii_uppercase + string.digits, k=random.randint(2, 20)
+            )
+        )
+        notes = "".join(
+            random.choices(
+                string.ascii_lowercase + string.digits, k=random.randint(5, 10)
+            )
+        )
+
+        item = f'{date},"{category}",{amount},"{method}","{description}","{notes}"'  # noqa: E501
+        items.append(item)
+
+    duration = (time.time() - start_time) * 1000
+    print(f"generation took {duration:.2f}ms")
+
+    items = "\n".join(sorted(items))
+
+    start_time = time.time()
+
+    with open(output_file, "w") as file:
+        file.writelines(f"{CSV_HEADERS}\n")
+        file.writelines(items)
+        file.writelines("\n")
+
+    duration = (time.time() - start_time) * 1000
+    print(f"wrote {output_file} in {duration:.2f}ms")
+
+    os.environ["PLUTUS_PROFILE"] = f"{DEMO_PROFILE}-{n}"
+
+    start_time = time.time()
+
+    process = Popen(
+        [SCRIPT_PATH, "show", "--summary"],
+        stdout=PIPE,
+        stderr=PIPE,
+        text=True,
+    )
+    stdout, _stderr = process.communicate()
+
+    duration = (time.time() - start_time) * 1000
+    print(
+        f"'{SCRIPT_NAME} show --summary' finished reporting in {duration:.2f}ms"  # noqa: E501
+    )
+
+    return items
+
+
+def open_file_in_editor(file, command):
+    editor = os.getenv("EDITOR")
+
+    if editor is None:
+        print(
+            f"""Your EDITOR environment variable is unset. It's a Unix convention to set it so
+programs know which code editor to open by default.
+
+Temporarily try running:
+
+  EDITOR=vim {SCRIPT_NAME} {command}
+
+You can persist this in your shell's rc file (bash, zsh, etc.) by adding:
+
+export EDITOR="vim"
+
+Replace "vim" with your editor's command, such as "code", "subl", "nano", etc..
+
+Once you've saved your rc file, open a new terminal session and re-run this:
+
+  {SCRIPT_NAME} {command}"""  # noqa: E501
+        )
+        sys.exit(1)
+
+    os.system(f"{editor} {file}")
+
+    return None
+
+
+def load_profile_csv(pattern="", sort="date", sort_summary=False):
+    result = {}
+    result["headers"] = []
+    result["items"] = {}
+    result["items"]["raw"] = []
+    result["items"]["parsed"] = []
+    headers_mapping = ""
+    pattern_q = ""
+
+    # Support quarterly filtering syntax.
+    if re.match(REGEX_DATE_TAX_Q, pattern):
+        pattern_parts = pattern.split("-")
+        pattern_year = pattern_parts[0]
+        pattern_q = pattern_parts[1]
+
+        # It's possible folks filter on something like: 2025-q1.*Income:
+        # We want to capture everything after 2025-q1. This also handles cases
+        # where 2025-q4.*Income:Hello-World is used (they used a hyphen).
+        pattern_rest = "-".join(pattern_parts[1:])[2:]
+
+        if pattern_q.startswith("q1"):
+            pattern_q = config["Settings"]["tax_quarter_q1"]
+        elif pattern_q.startswith("q2"):
+            pattern_q = config["Settings"]["tax_quarter_q2"]
+        elif pattern_q.startswith("q3"):
+            pattern_q = config["Settings"]["tax_quarter_q3"]
+        elif pattern_q.startswith("q4"):
+            pattern_q = config["Settings"]["tax_quarter_q4"]
+
+        pattern = f"{pattern_year}-({pattern_q}){pattern_rest}"
+
+    # If you're searching for 4 digits or quarters, it's probably a year so
+    # lets clamp it to the start of the line to avoid picking up false
+    # positives such as an amount in a different year that happens to match
+    # the current year (ie. 2025 == 2025.00).
+    #
+    # You can search for `2025\.` to get amounts of 2025.XX.
+    if (re.match(r"^\d{4}$", pattern) or pattern_q) and pattern[0] != "^":
+        pattern = f"^{pattern}"
+
+    with open(PLUTUS_PROFILE) as csvfile:
+        output_1, output_2 = tee(csvfile)
+
+        total_line_count = 0
+
+        # This combined with `tee` lets us iterate over the same file type
+        # but use different processing. The normal csv reader will mangle
+        # our custom quote set up so we have to read it as a file too.
+        for item, raw_item in zip(csv.reader(output_1), output_2):
+            # Ignore empty lines.
+            if not item:
+                continue
+
+            try:
+                # We want to get the headers with no extra parsing.
+                if total_line_count == 0:
+                    result["headers"] = item
+                    for index, value in enumerate(result["headers"]):
+                        headers_mapping += f"{index}  {value}\n"
+
+                    total_line_count += 1
+                    continue
+
+                total_line_count += 1
+
+                # If it parses correctly and there's extra columns, we want
+                # to protect against that as soon as possible.
+                if len(item) != CSV_ITEM_COUNT:
+                    raise Exception("FIELDS_COUNT_MISMATCH")
+
+                if re.search(pattern, raw_item):
+                    # This needs to be converted to a decimal here so it can be
+                    # sorted correctly.
+                    item[2] = round(Decimal(item[2]), 2)
+
+                    result["items"]["parsed"].append(item)
+                    result["items"]["raw"].append(raw_item.rstrip())
+
+            except Exception:
+                comma_count = raw_item.count(",")
+
+                display_error(total_line_count, "PARSE_FAILURE", raw_item)
+                print(
+                    f"""Here's a few things to check into:
+
+- The above line has {comma_count} comma(s), are your commas and quotes good?
+- A field may have an incorrect data type (ie. string instead of a number)
+- The CSV headers are not on the first line
+- Once you address the above for good measure run '{SCRIPT_NAME} lint'
+
+Here's the CSV headers:
+
+{headers_mapping}
+Here's the stack trace:
+"""
+                )
+                print(traceback.format_exc().rstrip())
+                sys.exit(1)
+
+    if sort is not None:
+        result["items"]["parsed"] = sort_by(
+            result["items"]["parsed"], sort, sort_summary
+        )
+
+    return result
+
+
+def print_csv_table(headers, items, table_type, format_columns=[]):
+    format_amounts = config.getboolean("Settings", "format_amounts")
+    format_negatives = config.getboolean(
+        "Settings", "format_negatives_with_parentheses"
+    )
+
+    # Calculate maximum length for each column (including the headers).
+    column_widths = [len(header) for header in headers]
+
+    id = 0
+    amount_total = 0
+    items_total = 0
+
+    # Calculate the max length for each column in the data items.
+    for item in items:
+        # Dynamically adjust columns depending on what's being output.
+        if table_type == "items":
+            id += 1
+            item.insert(0, id)
+
+            amount_total += item[3]
+            item.insert(4, round(amount_total, 2))
+        elif table_type == "summary":
+            id += 1
+            item.insert(0, id)
+
+            amount_total += item[2]
+            items_total += item[3]
+
+            item.insert(3, round(amount_total, 2))
+            item.insert(5, items_total)
+
+        for i, value in enumerate(item):
+            if format_columns and format_amounts:
+                for column in format_columns:
+                    if i == column:
+                        is_negative = "-" in str(value)
+
+                        if locale_success:
+                            value = locale.currency(value, grouping=True)
+                        else:
+                            # Fallback to using USD with commas.
+                            value = f"${value:,.2f}"
+
+                            # Shift the negative sign left 1 so we have -$1.00
+                            # instead of $-1.00.
+                            if is_negative:
+                                value = value.replace("-", "")
+                                value = f"-{value}"
+
+                        if format_negatives and is_negative:
+                            value = f"({value.replace('-', '')})"
+
+                        item[i] = value
+            elif not format_amounts:
+                # We still want to turn decimals into 2 decimal place strings.
+                for column in format_columns:
+                    if i == column:
+                        value = f"{value:.2f}"
+
+                    item[i] = value
+
+            column_widths[i] = max(column_widths[i], len(str(value)))
+
+    # Print headers with proper padding.
+    outline = "-" * (sum(column_widths) + 3 * (len(headers) - 1))
+    print(outline)
+    print(
+        " | ".join(
+            [
+                header.ljust(column_widths[i])
+                for i, header in enumerate(headers)
+            ]
+        )
+    )
+    print(outline)
+
+    # Print each item with proper padding.
+    for item in items:
+        print(
+            " | ".join(
+                [
+                    str(value).replace('"', "").ljust(column_widths[i])
+                    for i, value in enumerate(item)
+                ]
+            )
+        )
+
+    return None
+
+
+# ----------------------------------------------------------------------------
+# CLI functions
+# ----------------------------------------------------------------------------
+
+
+def cmd_show(args):
+    result = load_profile_csv(
+        args.pattern, sort=args.sort, sort_summary=args.summary
+    )
+
+    headers = result["headers"]
+    items_parsed = result["items"]["parsed"]
+    items_raw = result["items"]["raw"]
+
+    result_raw = []
+
+    # Add new headers to account for dynamically calculated columns.
+    headers.insert(0, " ")
+    headers.insert(4, "Total")
+    result_raw.append(",".join(headers))
+
+    if args.raw:
+        print(CSV_HEADERS)
+
+        for i, item in enumerate(items_parsed, start=1):
+            print(items_raw[i - 1])
+
+        return None
+
+    if args.summary or args.summary_with_items:
+        unique_aggregate_keys = set()
+
+        if args.summary:
+            summary_col = CSV_COLUMN_INDEX[args.summary]
+        else:
+            summary_col = CSV_COLUMN_INDEX[args.summary_with_items]
+
+        summary_header = list(CSV_COLUMN_INDEX.keys())[
+            list(CSV_COLUMN_INDEX.values()).index(summary_col)
+        ].capitalize()
+
+        for _i, item in enumerate(items_parsed):
+            unique_aggregate_keys.add(item[summary_col])
+
+        aggregated_items = {}
+        unique_aggregate_keys = sorted(list(unique_aggregate_keys))
+
+        for key in unique_aggregate_keys:
+            aggregated_items[key] = {}
+            aggregated_items[key]["amount"] = 0
+            aggregated_items[key]["total"] = 0
+            aggregated_items[key]["items"] = 0
+
+        for _i, item in enumerate(items_parsed):
+            if (
+                item[summary_col] in unique_aggregate_keys
+                or items_raw[summary_col] in unique_aggregate_keys
+            ):
+                aggregated_items[item[summary_col]]["amount"] += item[2]
+                aggregated_items[item[summary_col]]["items"] += 1
+
+        total = 0
+        aggregate_result = []
+
+        for key, value in aggregated_items.items():
+            total += aggregated_items[key]["amount"]
+            amount_ = round(value["amount"], 2)
+
+            aggregate_result.append([key, amount_, value["items"]])
+
+        aggregate_result = sort_by(aggregate_result, args.sort, args.summary)
+
+        summary_headers = [
+            " ",
+            summary_header,
+            "Amount",
+            "Total",
+            "Items",
+            "Total",
+        ]
+        print_csv_table(
+            summary_headers,
+            aggregate_result,
+            "summary",
+            format_columns=[2, 3],
+        )
+
+        if args.summary_with_items:
+            print("\n")
+        else:
+            return None
+
+    print_csv_table(headers, items_parsed, "items", format_columns=[3, 4])
+
+    return None
+
+
+def cmd_insert(args):
+    result = load_profile_csv("", sort="date-")
+
+    items_parsed = result["items"]["parsed"]
+
+    category_picker = {}
+    method_picker = {}
+    unique_categories = set()
+    unique_methods = set()
+
+    for item in items_parsed:
+        unique_categories.add(item[1])
+        unique_methods.add(item[3])
+
+    unique_categories = sorted(list(unique_categories))
+    unique_methods = sorted(list(unique_methods))
+
+    # ------------------------------------------------------------------------
+    # Category
+    # ------------------------------------------------------------------------
+    category_index = 1
+    for category in unique_categories:
+        if re.search(rf"{args.category}", category, re.IGNORECASE):
+            category_picker[str(category_index)] = category
+            print(f"({category_index}) {category}")
+            category_index += 1
+
+    category = ""
+    category_error = 0
+    is_new_category = False
+
+    match len(category_picker):
+        case 0:
+            print(
+                f"'{args.category}' returned no categories, try a different filter"
+            )
+            sys.exit(1)
+        case 1:
+            category = category_picker["1"]
+        case _:
+            while not category or category_error > 0:
+                category = input(
+                    "\nInput a category number or create a new category: "
+                )
+                category = category.strip()
+
+                is_new_category = False
+                if category not in category_picker:
+                    category_error = validate_category(
+                        category, f'"{category}"', 1, category
+                    )
+
+                    if category_error > 0:
+                        continue
+
+                    category = category
+                    is_new_category = True
+                else:
+                    category = category_picker[category]
+
+                category_error = 0
+
+    print(f"\nHere's a preview up to the latest 5 items for [{category}]:\n")
+
+    if is_new_category:
+        print("There are none since you are creating a new category")
+    else:
+        limit = 0
+        latest_items = []
+        for item in items_parsed:
+            if category == item[1]:
+                latest_items.append(item)
+                limit += 1
+
+            if limit >= 5:
+                break
+
+        latest_items = sort_by(latest_items, column="date")
+        for item in latest_items:
+            item[2] = f"{item[2]:.2f}"
+            print(item)
+
+    # ------------------------------------------------------------------------
+    # Date
+    # ------------------------------------------------------------------------
+    date = ""
+    date_error = 0
+    is_date_valid = False
+    today = datetime.today().strftime("%Y-%m-%d")
+
+    while not is_date_valid:
+        date = input(
+            f"\nInput the date or use today as the default ({today}): "
+        )
+
+        if date == "":
+            date = today
+        else:
+            date = date.strip()
+
+            date_error = validate_date(date, 1, date)
+
+            if date_error > 0:
+                continue
+
+            date = date
+
+        is_date_valid = True
+
+    # ------------------------------------------------------------------------
+    # Amount
+    # ------------------------------------------------------------------------
+    amount = ""
+    amount_error = 0
+
+    while not amount or amount_error > 0:
+        amount = input(
+            "\nInput the unformatted amount with 2 decimal places (ie. 1000.00): "  # noqa: E501
+        )
+
+        try:
+            amount = amount.strip()
+
+            # We want this to skip instead of throwing an error.
+            if not amount:
+                continue
+
+            # In case commas are used, let's silently ignore them as a favor.
+            amount = Decimal(amount.replace(",", ""))
+            amount = f"{amount:.2f}"
+        except Exception:
+            pass
+
+        amount_error = validate_amount(amount, 1, amount)
+
+    # ------------------------------------------------------------------------
+    # Method
+    # ------------------------------------------------------------------------
+    print()
+    for i, method in enumerate(unique_methods, start=1):
+        method_picker[str(i)] = method
+        print(f"({i}) {method}")
+
+    method = ""
+    method_error = 0
+
+    while not method or method_error > 0:
+        method = input(
+            "\nInput a payment method number or create a new method: "
+        )
+
+        method = method.strip()
+
+        if method not in method_picker:
+            method_error = validate_method(method, f'"{method}"', 1, method)
+
+            if method_error > 0:
+                continue
+
+            method = method
+        else:
+            method = method_picker[method]
+
+        method_error = 0
+
+    # ------------------------------------------------------------------------
+    # Description
+    # ------------------------------------------------------------------------
+    description = ""
+    description_error = 0
+    is_description_valid = False
+
+    while not is_description_valid:
+        description = input(
+            "\nInput description (bank details, etc.) or leave it empty: "
+        )
+
+        description = description.strip()
+
+        raw_description = f'"{description}"' if description else ""
+
+        description_error = validate_description(
+            description, raw_description, 1, description
+        )
+
+        if description_error > 0:
+            continue
+
+        is_description_valid = True
+
+    # ------------------------------------------------------------------------
+    # Notes
+    # ------------------------------------------------------------------------
+    notes = ""
+    notes_error = 0
+    are_notes_valid = False
+
+    while not are_notes_valid:
+        notes = input(
+            "\nInput notes (personal comments, etc.) or leave it empty: "
+        )  # noqa: E501
+
+        notes = notes.strip()
+
+        raw_notes = f'"{notes}"' if notes else ""
+
+        notes_error = validate_notes(notes, raw_notes, 1, notes)
+
+        if notes_error > 0:
+            continue
+
+        are_notes_valid = True
+
+    # ------------------------------------------------------------------------
+    # Confirm we want to continue
+    # ------------------------------------------------------------------------
+    category = f'"{category}"'
+    method = f'"{method}"'
+
+    if description:
+        description = f'"{description}"'
+
+    if notes:
+        notes = f'"{notes}"'
+
+    new_item = f"{date},{category},{amount},{method},{description},{notes}"
+
+    print(f"\n{COLOR_GREEN}{new_item}{COLOR_RESET}")
+
+    y = ""
+
+    while y != "y":
+        y = input(
+            "\nDoes this new item look good? Enter y to save it or CTRL + c to cancel: "  # noqa: E501
+        )
+
+        y = y.lower()
+
+        if y == "y":
+            break
+
+    # ------------------------------------------------------------------------
+    # Save and sort
+    # ------------------------------------------------------------------------
+    with open(PLUTUS_PROFILE, "a") as file:
+        file.write(f"{new_item}\n")
+
+    if not cmd_edit(sort=True):
+        print("\nYour new item was saved successfully!")
+
+    return None
+
+
+def cmd_edit(sort=True):
+    if not sort:
+        open_file_in_editor(PLUTUS_PROFILE, "edit")
+
+        return None
+
+    result = load_profile_csv()
+
+    raw_headers = ",".join(result["headers"])
+    raw_items = "\n".join(result["items"]["raw"])
+    raw_items_sorted = "\n".join(sorted(result["items"]["raw"]))
+
+    diff = generate_diff(raw_items, raw_items_sorted, "original", "new")
+
+    if diff:
+        print()
+        print(f"{PLUTUS_PROFILE} was sorted, here's what changed:\n")
+        print(diff)
+
+    # We always want to write a new file even if there's no diff. That's
+    # because we can still remove empty lines.
+    with open(PLUTUS_PROFILE, "w") as file:
+        file.writelines(f"{raw_headers}\n")
+        file.writelines(raw_items_sorted)
+        file.writelines("\n")
+
+    return diff
+
+
+def cmd_lint(args):
+    # We need to disable sorting to get accurate line references.
+    result = load_profile_csv("", sort=None)
+
+    headers = result["headers"]
+    headers_raw = ",".join(headers)
+
+    items_raw = result["items"]["raw"]
+    items_parsed = result["items"]["parsed"]
+
+    error_count = 0
+    warning_count = 0
+
+    if headers_raw != CSV_HEADERS:
+        display_error(1, "CSV_HEADERS_MISMATCH", "")
+        print(generate_diff(headers_raw, CSV_HEADERS, "yours", "expected"))
+        error_count += 1
+
+    for i, item in enumerate(items_parsed, start=1):
+        # The raw item list has headers, so ignore that count.
+        raw_item = items_raw[i - 1]
+
+        try:
+            raw_item_parts = parse_raw_csv_line(raw_item)
+            raw_category = raw_item_parts[1]
+            raw_amount = raw_item_parts[2]
+            raw_method = raw_item_parts[3]
+            raw_description = raw_item_parts[4]
+            raw_notes = raw_item_parts[5]
+        except IndexError:
+            validate_item_count(raw_item_parts, i, raw_item)
+
+        validate_item_count(item, i, raw_item)
+
+        # Let us never speak of this one.
+        i_ = i + 1
+
+        for index, value in enumerate(item):
+            # We don't want to validate whitespace for description / notes
+            # since they could come from an external source that allows leading
+            # and trailing whitespace.
+            if index == 4 or index == 5:
+                continue
+            error_count += validate_whitespace(value, i_, raw_item)
+
+        error_count += validate_date(item[0], i_, raw_item)
+        error_count += validate_category(item[1], raw_category, i_, raw_item)
+        error_count += validate_amount(raw_amount, i_, raw_item)
+
+        if not args.no_warnings:
+            warning_count += validate_amount_sign(
+                item[1], raw_amount, i_, raw_item
+            )
+
+        error_count += validate_method(item[3], raw_method, i_, raw_item)
+        error_count += validate_description(
+            item[4], raw_description, i_, raw_item
+        )
+        error_count += validate_notes(item[5], raw_notes, i_, raw_item)
+
+    items_raw_str = "\n".join(items_raw)
+    items_raw_str_sorted = "\n".join(sorted(items_raw))
+    items_raw_str_set = "\n".join(sorted(set(items_raw)))
+
+    error_count += validate_sort_date(items_raw_str, items_raw_str_sorted)
+    error_count += validate_unique(
+        items_raw_str_sorted, items_raw_str_set, args.no_unique_errors
+    )
+
+    if error_count > 0:
+        error_label = "errors"
+
+        if error_count == 1:
+            # Strip off the plural "s".
+            error_label = error_label[:-1]
+
+        print(
+            f"\n{error_count} linting {error_label} occurred, here's all of the rules to check into:"  # noqa: E501
+        )
+
+        print(info_lint_rules())
+
+    if error_count > 0 and not args.no_errors:
+        sys.exit(1)
+
+    return None
+
+
+def info_categories():
+    categories = [
+        "Business Expenses:Accountant",
+        "Business Expenses:Affiliates",
+        "Business Expenses:Bank",
+        "Business Expenses:Consulting",
+        "Business Expenses:Dining Out",
+        "Business Expenses:Education",
+        "Business Expenses:Hosting:Domain Names",
+        "Business Expenses:Postage",
+        "Business Expenses:Rent",
+        "Business Expenses:Services",
+        "Business Expenses:Software",
+        "Business Expenses:Supplies",
+        "Business Expenses:Travel",
+        "Income:Ads",
+        "Income:Affiliates",
+        "Income:Consulting",
+        "Income:Education",
+        "Income:Employment",
+        "Income:Interest",
+        "Income:Merch",
+        "Income:Sponsors:OpenSource",
+        "Personal Expenses:Clothes",
+        "Personal Expenses:Dining Out",
+        "Personal Expenses:Donations",
+        "Personal Expenses:Education",
+        "Personal Expenses:Entertainment:Games",
+        "Personal Expenses:Entertainment",
+        "Personal Expenses:Gifts",
+        "Personal Expenses:Groceries",
+        "Personal Expenses:Health",
+        "Personal Expenses:Medical:Prescriptions",
+        "Personal Expenses:Medical:Services",
+        "Personal Expenses:Rent",
+        "Personal Expenses:Supplies",
+        "Personal Expenses:Travel",
+        "Personal Expenses:Utilities:Cell Phone",
+        "Personal Expenses:Utilities:Internet",
+        "Tax:Deductions",
+        "Tax:Paid",
+        "Tax:Refunds",
+    ]
+
+    return categories
+
+
+def info_items(no_dynamic_years=False):
+    year = "2025"
+    last_year = "2024"
+
+    if not no_dynamic_years:
+        # Demos should be up to date but not for our tests!
+        year = datetime.now().year
+        last_year = datetime.now().year - 1
+
+    items = [
+        f"{CSV_HEADERS}",
+        f'{last_year}-01-12,"Personal Expenses:Travel",-20.01,"FreedomCard","MOBIL 7581245411",',  # noqa: E501
+        f'{last_year}-02-28,"Personal Expenses:Travel",-32.00,"FreedomCard","MTA*LIRR STATION TIX","Visit NYC"',  # noqa: E501
+        f'{last_year}-04-30,"Personal Expenses:Groceries",-84.21,"FreedomCard","FARMER\'S MARKET",',  # noqa: E501
+        f'{last_year}-06-09,"Personal Expenses:Dining Out",-10.00,"SapphireCard","LISBOA PIZZA","Pineapple Pizza"',  # noqa: E501
+        f'{last_year}-07-17,"Business Expenses:Rent",-1600.00,"Cash",,',
+        f'{last_year}-08-24,"Business Expenses:Dining Out",-70.00,"SapphireCard","GOLDEN CORRAL","Dinner with King Midas"',  # noqa: E501
+        f'{last_year}-09-15,"Income:Sponsors:OpenSource",0.01,"Checking","NY STOCK EXCHANGE ID: 1507","Zero Cool"',  # noqa: E501
+        f'{last_year}-11-30,"Income:Affiliates:DigitalOcean",25.00,"PayPal","69Y39549RO563415Z","do@example.com"',  # noqa: E501
+        f'{year}-02-05,"Personal Expenses:Entertainment:Games",-5.03,"FreedomCard","WL *Steam Purchase","Hollow Knight"',  # noqa: E501
+        f'{year}-02-28,"Personal Expenses:Travel",-1244.03,"FreedomCard","ICEAIR     000AX7DU80","Flying to Antartica"',  # noqa: E501
+        f'{year}-03-17,"Personal Expenses:Groceries",-14.14,"FreedomCard","FARMER\'S MARKET",',  # noqa: E501
+        f'{year}-04-30,"Personal Expenses:Groceries",-84.21,"FreedomCard","FARMER\'S MARKET",',  # noqa: E501
+        f'{year}-05-02,"Tax:Refunds",1614.00,"Checking","US TREASURY IRS  AID: 5557652752","for {last_year}"',  # noqa: E501
+        f'{year}-05-04,"Tax:Refunds",236.00,"Checking","NYS DTP PIT PAYMENT AID: 00034587","for {last_year}"',  # noqa: E501
+        f'{year}-05-19,"Personal Expenses:Entertainment",-16.83,"FreedomCard","NETFLIX.COM",',  # noqa: E501
+        f'{year}-06-05,"Income:Merch",360.28,"Checking","Zelle payment from STICKERS INC.","Programming stickers"',  # noqa: E501
+        f'{year}-07-06,"Income:Consulting",300.00,"Checking","Zelle payment from BOBBY TABLES","Helped with Flask"',  # noqa: E501
+        f'{year}-07-14,"Personal Expenses:Entertainment:Games",-10.17,"FreedomCard","WL *Steam Purchase","Ori and the Blind Forest"',  # noqa: E501
+        f'{year}-07-16,"Income:Consulting",600.00,"Checking","ACME INC. PPD ID: 5551234567890","Helped with Docker"',  # noqa: E501
+        f'{year}-08-01,"Business Expenses:Hosting:DigitalOcean",-12.00,"FreedomCard","DIGITALOCEAN.COM",',  # noqa: E501
+        f'{year}-08-01,"Business Expenses:Services",-17.70,"Checking","Zelle payment to WILLIAM THATCHER","Jousting lessons"',  # noqa: E501
+        f'{year}-08-18,"Business Expenses:Rent",-3200.00,"Cash",,"2 months"',
+        f'{year}-09-01,"Business Expenses:Hosting:DigitalOcean",-12.00,"FreedomCard","DIGITALOCEAN.COM",',  # noqa: E501
+        f'{year}-09-01,"Business Expenses:Services",-24.90,"Checking","Zelle payment to WILLIAM THATCHER","Jousting lessons"',  # noqa: E501
+        f'{year}-09-03,"Business Expenses:Hosting:Domain Names",-10.95,"PayPal","2A325584B6472273W","nickjanetakis.com, NameSilo"',  # noqa: E501
+        f'{year}-10-11,"Income:Consulting",1500.00,"PayPal","55517238SB795472B","alice@example.com, helped with Flask"',  # noqa: E501
+        f'{year}-10-17,"Income:Consulting",600.00,"Checking","Zelle payment from BOBBY TABLES","Helped with Flask"',  # noqa: E501
+        f'{year}-10-30,"Income:Affiliates:Amazon",123.45,"Checking","AMAZON.COM, INC. PAYMENTS",',  # noqa: E501
+        f'{year}-11-30,"Income:Affiliates:Amazon",345.67,"Checking","AMAZON.COM, INC. PAYMENTS",',  # noqa: E501
+        f'{year}-11-30,"Income:Affiliates:DigitalOcean",25.00,"PayPal","0Y420200EZ1797431","do@dexample.com"',  # noqa: E501
+        f'{year}-11-30,"Income:Affiliates:DigitalOcean",50.00,"PayPal","27T60611H28616305","do@example.com"',  # noqa: E501
+        f'{year}-12-30,"Income:Affiliates:Amazon",234.56,"Checking","AMAZON.COM, INC. PAYMENTS",',  # noqa: E501
+    ]
+
+    return items
+
+
+def info_lint_rules():
+    lint_rules = f"""
+------------------------------------------------------------------------------
+Validation rules used for linting
+------------------------------------------------------------------------------
+CSV_HEADERS_MISMATCH
+  - CSV headers match {CSV_HEADERS}
+
+PARSE_FAILURE
+  - Items have exactly {CSV_ITEM_COUNT} fields
+
+WHITESPACE_MISMATCH
+  - Item fields have no leading or trailing whitespace
+
+DATE_MISMATCH
+  - Dates match {REGEX_DATE}, can be parsed into a date and are not quoted
+  - {REGEX_DATE_TAX_Q} is also accepted for easy quarterly tax filtering
+
+CATEGORY_MISMATCH
+  - Categories match {REGEX_CATEGORY} and are quoted
+
+AMOUNT_MISMATCH
+  - Amounts match {REGEX_AMOUNT} and are not quoted
+
+METHOD_MISMATCH
+  - Methods match {REGEX_METHOD} and are quoted
+
+DESCRIPTION_MISMATCH
+  - Descriptions are quoted (double quotes) if they exist
+
+NOTES_MISMATCH
+  - Notes are quoted (double quotes) if they exist
+
+SORT_BY_DATE_MISMATCH
+  - Items are sorted by date
+
+UNIQUENESS_MISMATCH
+  - Items are unique
+  - Set --no-unique-errors to not exit 1 if there are duplicates
+
+INCOME_IS_NEGATIVE
+  - Amounts in income related categories are negative
+
+EXPENSE_IS_POSITIVE
+  - Amounts in expense related categories are positive"""  # noqa: E501
+
+    return lint_rules
+
+
+def cmd_info(args):
+    all = False
+
+    if (
+        not args.categories
+        and not args.items
+        and not args.lint_rules
+        and not args.template_example
+        and not args.template
+    ):
+        all = True
+
+    if all or args.categories:
+        print(
+            """
+------------------------------------------------------------------------------
+Categories to use as a starting point
+------------------------------------------------------------------------------
+- Used to help filter your items
+- Split categories into subcategories with the colon character
+  - Supports as much or as little subcategory nesting as you want
+- Cannot contain these characters: " ' , (ie. Hell'o)
+- Cannot start or end with a colon (ie. :Hello, Hello: or :Hello:)
+- Cannot have 2 or more colons next to each other (ie. Hello::World)
+------------------------------------------------------------------------------
+"""  # noqa: E501
+        )
+        print("\n".join(info_categories()))
+
+    if all or args.items:
+        items = info_items(args.no_dynamic_years)
+
+        sort_by_str_date(items)
+
+        print(
+            f"""
+------------------------------------------------------------------------------
+Items are shown in their raw format here to see how they are structured
+------------------------------------------------------------------------------
+- Used to record your transaction details
+- Must be sorted by date with the newest items on the bottom
+  - You will be able to sort on any column when viewing these items
+- All fields except the date and amount should be double quoted for consistency
+  - Except if you have no description or notes, you can leave them empty
+- Date
+  - Formatted as YYYY-MM-DD
+  - Formatted as YYYY-q(1|2|3|4) for easier tax quarter filtering
+  - Cannot be wrapped in double quotes
+- Category
+  - Must be wraped in double quotes
+- Amount
+  - Formatted as a positive or negative number to 2 decimal places
+    - A config option lets you display negatives as (10.00) instead of -10.00
+  - Cannot contain currency formatting characters such as a comma
+    - There are formatting options to display them with currency symbols
+- Method
+  - Used to help track how a transaction occurred (Checking, CreditCard, Zelle, etc.)
+- Description
+  - Optional details from your bank statement or anything of interest in a CSV source
+- Notes
+  - Optional metadata to store anything such as comments or tags to filter on
+
+'{SCRIPT_NAME} lint' will help identify any formatting issues!
+------------------------------------------------------------------------------
+"""  # noqa: E501
+        )
+
+        print("\n".join(items))
+
+        print(
+            f"\nPretty print items with '{SCRIPT_NAME} show' and check --help for filtering / sorting options"  # noqa: E501
+        )
+
+    if all or args.lint_rules:
+        print(info_lint_rules())
+
+    template_example = """
+------------------------------------------------------------------------------
+US estimated tax schedule
+------------------------------------------------------------------------------
+
+Payment period        Due date
+Jan 1st - Mar 31st    Apr 15th
+Apr 1st - May 31st    Jun 15th
+Jun 1st - Aug 31st    Sep 15th
+Sep 1st - Dec 31st    Jan 15th of the following year
+
+If the due date falls on a weekend or holiday, it is due the next business day.
+
+------------------------------------------------------------------------------
+Tax checklist
+------------------------------------------------------------------------------
+
+Questions for my accountant:
+
+- TODO
+
+Tasks to complete:
+
+- ? Wait on 1099 from X
+- ? Wait on 1099 from Y
+- ? Wait on 1099 from Z
+- ? Wait on W-2 from X
+- ? Wait on 1095-C from X
+- ? Wait on K-1 from X
+- ? Confirm all numbers listed in the next sections
+- ? Send accountant all tracked numbers and tax forms
+- ? Confirm max retirement account deposit amounts with accountant (SEP, etc.)
+- ? Receive, review and sign tax form
+- ? Deposit max retirement account amounts
+- ? Confirm max requirement account amounts
+- ? Receive and pay accountant's invoice
+- ? Pay any owed additional taxes or receive a refund
+
+Confirm already paid estimated taxes:
+
+- ? Check bank account + what was sent to accountant and confirm amounts match
+
+Confirm W-2 taxable income:
+
+- ? Check bank account + provider and confirm deposit amounts match
+
+Confirm 401k:
+
+- ? Check brokerage + provider and confirm deposit amounts match
+
+Confirm SEP:
+
+- ? Check brokerage and confirm deposit amounts match
+
+Confirm investments:
+
+- ? Check brokerage and confirm deposit amounts match
+
+Confirm self employment income:
+
+- ? Check all income categories against their payment method source
+
+Confirm self employment business expenses:
+
+- ? Check all business expense categories against their payment method source"""  # noqa: E501
+
+    # Avoid showing the example and custom templates at once. It's likely that
+    # if someone has their own template, they don't want to see the example.
+    if (all or args.template_example) and not all:
+        print(template_example)
+
+    if all or args.template:
+        if os.path.exists(CONFIG_INFO_TEMPLATE):
+            with open(CONFIG_INFO_TEMPLATE) as file:
+                print(f"\n{file.read()}")
+        else:
+            print(
+                f"""
+------------------------------------------------------------------------------
+Custom template output
+------------------------------------------------------------------------------
+'{CONFIG_INFO_TEMPLATE}' does not exist
+
+Create that file with '{SCRIPT_NAME} config --edit-info' and put anything you'd like.
+
+This literal "Custom template output" header is only shown here. Your template
+file will be output exactly what's in it, this lets you use custom headers.
+
+Run '{SCRIPT_NAME} info --template-example' to view the original template example.
+
+Here's the example template file:
+{template_example}
+"""  # noqa: E501
+            )
+
+    return None
+
+
+def cmd_demo(args):
+    categories = info_categories()
+
+    if args.init_benchmarks:
+        run_demo_benchmark(1000, categories)
+        run_demo_benchmark(10000, categories)
+        run_demo_benchmark(100000, categories)
+
+        print(
+            f"""
+Optionally confirm these results on your own with your shell's time command:
+
+time PLUTUS_PROFILE="{DEMO_PROFILE}-1000" {SCRIPT_NAME} show --summary > /dev/null
+time PLUTUS_PROFILE="{DEMO_PROFILE}-10000" {SCRIPT_NAME} show --summary > /dev/null
+time PLUTUS_PROFILE="{DEMO_PROFILE}-100000" {SCRIPT_NAME} show --summary > /dev/null
+
+Remove '> /dev/null' to see the output printed, it won't take much longer,
+it redirects to /dev/null to avoid spamming your terminal output"""  # noqa: E501
+        )
+
+        return None
+
+    if args.init:
+        items = info_items(args.no_dynamic_years)
+
+        with open(DEMO_PROFILE, "w") as file:
+            file.write("\n".join(items))
+            file.write("\n")
+
+            print(
+                f"""------------------------------------------------------------------------------
+Temporarily use the demo profile
+------------------------------------------------------------------------------
+
+Run this in your terminal to use the demo profile:
+
+export PLUTUS_PROFILE="{DEMO_PROFILE}"
+
+Now every {SCRIPT_NAME} command you run in this terminal session will use the
+demo profile instead of your configured profile. If you open a new terminal
+session (window, tab, split pane, etc.) you will need to set it again.
+
+Run this in your terminal to stop using the demo profile:
+
+unset PLUTUS_PROFILE && rm {DEMO_PROFILE}
+
+Now every {SCRIPT_NAME} command you run will use your configured profile."""
+            )
+
+            print(
+                f"""
+------------------------------------------------------------------------------
+Quickly reference example categories, items and more
+------------------------------------------------------------------------------
+
+You can run '{SCRIPT_NAME} info --categories --items' at any time within any
+any profile to get a list of categories to use as inspiration as well as items
+to see how they are formatted. The above command doesn't write anything to disk."""  # noqa: E501
+            )
+
+    return None
+
+
+def cmd_config(args):
+    if args.edit:
+        open_file_in_editor(SCRIPT_CONFIG, "config --edit")
+    elif args.edit_info:
+        open_file_in_editor(CONFIG_INFO_TEMPLATE, "config --edit-info")
+    else:
+        with open(SCRIPT_CONFIG) as file:
+            print(file.read().rstrip("\n"))
+
+    return None
+
+
+def cmd_alias(args):
+    if "Aliases" not in config:
+        with open(SCRIPT_CONFIG, "a") as file:
+            file.write("\n[Aliases]\n")
+
+        print(
+            f"""{SCRIPT_CONFIG} was missing the [Aliases] section
+
+It has been added automatically, run '{SCRIPT_NAME} alias --help' to learn more"""  # noqa: E501
+        )
+        sys.exit(0)
+
+    aliases = list(config.items("Aliases"))
+
+    if not aliases:
+        print(f"{SCRIPT_CONFIG} has no aliases defined\n")
+        print(help_alias())
+
+        return None
+
+    # Let's do our best to provide something helpful.
+    if not args.name:
+        last_alias = "hi"
+        for k, v in aliases:
+            print(f"{k} = {v}")
+            last_alias = k
+
+        print(
+            f"\nRun an alias by passing its name as an argument, for example: {SCRIPT_NAME} alias {last_alias}"  # noqa: E501
+        )
+        sys.exit(1)
+
+    # All positional args that aren't related to the alias and its vars / args.
+    args_rest = " ".join(args.args)
+
+    for k, v in aliases:
+        if not v:
+            print(
+                f"'{k}' has nothing to run, edit this alias with '{SCRIPT_NAME} config --edit'"  # noqa: E501
+            )
+            sys.exit(1)
+
+        if k == args.name[0]:
+            # Make life nicer by padding missing alias vars with empty strings.
+            # This lets you create more general purposes aliases, such as a
+            # report that's optionally filtered by a date / extra regex filter.
+            var_arg_count_diff = v.count("$$") - len(args.name[1:])
+            for i in range(var_arg_count_diff):
+                args.name.append("")
+
+            for name in args.name[1:]:
+                v = v.replace("$$", name, 1)
+
+            v = f"{v} {args_rest}"
+
+            process = Popen(
+                v,
+                stdout=PIPE,
+                stderr=PIPE,
+                shell=True,
+                text=True,
+            )
+
+            stdout, stderr = process.communicate()
+            rc = process.returncode
+
+            if rc == 0:
+                print(stdout.rstrip())
+            else:
+                print(
+                    f"'{k}' failed to run, try adjusting it with '{SCRIPT_NAME} config --edit'\n"  # noqa: E501
+                )
+                print(f"{v}\n")
+                print(stderr.rstrip())
+
+            sys.exit(rc)
+
+    print(f"'{args.name[0]}' not found, here's all of your aliases:\n")
+
+    for k, v in aliases:
+        print(f"{k} = {v}")
+
+    sys.exit(1)
+
+    return None
+
+
+def cmd_version():
+    return print(SCRIPT_VERSION)
+
+
+# ----------------------------------------------------------------------------
+# CLI arguments
+# ----------------------------------------------------------------------------
+
+parser = argparse.ArgumentParser(
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(
+        f"""\
+    {SCRIPT_NAME.capitalize()} is a tool to help track your income and expenses.
+
+    Please report issues or feedback at https://github.com/nickjj/{SCRIPT_NAME}
+    """  # noqa: E501
+    ),
+)
+
+subparsers = parser.add_subparsers(dest="command")
+
+parser_show = subparsers.add_parser(
+    "show",
+    help="View your items",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_show()),
+)
+parser_insert = subparsers.add_parser(
+    "insert",
+    help="Insert a new item",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_insert()),
+)
+parser_edit = subparsers.add_parser(
+    "edit",
+    help="Edit items in your favorite code editor",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_edit()),
+)
+parser_lint = subparsers.add_parser(
+    "lint",
+    help="Identify formatting issues",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_lint()),
+)
+parser_info = subparsers.add_parser(
+    "info",
+    help="View examples, tips and templates",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_info()),
+)
+parser_demo = subparsers.add_parser(
+    "demo",
+    help="Generate sample data and benchmarks",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_demo()),
+)
+parser_config = subparsers.add_parser(
+    "config",
+    help="View and edit your config files",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_config()),
+)
+parser_alias = subparsers.add_parser(
+    "alias",
+    help="Run custom shortcuts",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_alias()),
+)
+parser_version = subparsers.add_parser(
+    "version",
+    help="Show the version (--version and -v work too)",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    description=textwrap.dedent(help_version()),
+)
+
+parser_show_group = parser_show.add_mutually_exclusive_group()
+parser_demo_group = parser_demo.add_mutually_exclusive_group(required=True)
+parser_info_group = parser_info.add_mutually_exclusive_group()
+parser_config_group = parser_config.add_mutually_exclusive_group()
+
+# This is an optional parameter, nargs ? says it can be omit or defined once.
+parser_show.add_argument(
+    "pattern",
+    nargs="?",
+    metavar="PATTERN",
+    default="",
+    help="Optionally filter results by a regex pattern",
+)
+
+parser_show.add_argument(
+    "-s",
+    "--sort",
+    type=validate_sort_column,
+    metavar="FIELD",
+    default="Date",
+    help="Bidirectionally sort results by a specific field",
+)
+
+parser_show_group.add_argument(
+    "-m",
+    "--summary",
+    nargs="?",
+    const="category",
+    type=validate_summary_column,
+    metavar="COLUMN",
+    help="Aggregate amount totals and item counts for a specific column type",
+)
+
+parser_show_group.add_argument(
+    "-w",
+    "--summary-with-items",
+    nargs="?",
+    const="category",
+    type=validate_summary_column,
+    metavar="COLUMN",
+    help="View both a summary of column types and items",
+)
+
+parser_show.add_argument(
+    "-r",
+    "--raw",
+    default=False,
+    action="store_true",
+    help="View your profile's lines without any processing except filtering",
+)
+
+parser_insert.add_argument(
+    "-c",
+    "--category",
+    metavar="PATTERN",
+    default="",
+    help="Filter categories by a regex pattern",
+)
+
+parser_edit.add_argument(
+    "-s",
+    "--sort",
+    default=False,
+    action="store_true",
+    help="Sort your profile and show a diff if anything changed",
+)
+
+parser_lint.add_argument(
+    "-E",
+    "--no-errors",
+    default=False,
+    action="store_true",
+    help="Don't exit with status code 1 (could be useful in CI)",
+)
+
+parser_lint.add_argument(
+    "-U",
+    "--no-unique-errors",
+    default=False,
+    action="store_true",
+    help="Don't exit with status code 1 if items are duplicated",
+)
+
+parser_lint.add_argument(
+    "-W",
+    "--no-warnings",
+    default=False,
+    action="store_true",
+    help="Don't show warnings",
+)
+
+parser_lint.add_argument(
+    "-a",
+    "--unique-amounts-date",
+    default=False,
+    action="store_true",
+    help="Check only the date + amount for uniqueness instead of all fields",
+)
+
+parser_info.add_argument(
+    "-c",
+    "--categories",
+    default=False,
+    action="store_true",
+    help="View example categories to use as a starting point",
+)
+
+parser_info.add_argument(
+    "-i",
+    "--items",
+    default=False,
+    action="store_true",
+    help="View example items to see how they are structured",
+)
+
+parser_info.add_argument(
+    "-l",
+    "--lint-rules",
+    default=False,
+    action="store_true",
+    help="View the rules used to validate your profile",
+)
+
+parser_info_group.add_argument(
+    "-t",
+    "--template",
+    default=False,
+    action="store_true",
+    help="View the custom template in your config directory",
+)
+
+parser_info_group.add_argument(
+    "-p",
+    "--template-example",
+    default=False,
+    action="store_true",
+    help="View the example custom template as a reference",
+)
+
+parser_demo_group.add_argument(
+    "-n",
+    "--init",
+    default=False,
+    action="store_true",
+    help="Write a demo profile to disk",
+)
+
+parser_demo_group.add_argument(
+    "-b",
+    "--init-benchmarks",
+    default=False,
+    action="store_true",
+    help="Write multiple demo profiles to disk and measure their performance",
+)
+
+# This is a hidden option to make determinstic demos (useful for testing).
+parser_demo.add_argument(
+    "-D",
+    "--no-dynamic-years",
+    default=False,
+    action="store_true",
+    help=argparse.SUPPRESS,
+)
+parser_info.add_argument(
+    "-D",
+    "--no-dynamic-years",
+    default=False,
+    action="store_true",
+    help=argparse.SUPPRESS,
+)
+
+parser_config_group.add_argument(
+    "-e",
+    "--edit",
+    default=False,
+    action="store_true",
+    help="Edit your config file",
+)
+
+parser_config_group.add_argument(
+    "-i",
+    "--edit-info",
+    default=False,
+    action="store_true",
+    help="Edit your custom info template",
+)
+
+# This is an optional parameter, nargs * says zero or more arguments.
+parser_alias.add_argument(
+    "name",
+    nargs="*",
+    metavar="NAME",
+    default="",
+    help="An alias name that you have defined in your config",
+)
+
+parser_alias.add_argument(
+    "args",
+    nargs=argparse.REMAINDER,
+    metavar="ARGS",
+    help="Any arguments will be passed directly to your alias",
+)
+
+if __name__ == "__main__":
+    # Process these before checking for a profile.
+    if len(sys.argv) == 2 and sys.argv[1] in ("-v", "--version", "version"):
+        # Let's be nice and support a number of ways to get the version.
+        cmd_version()
+        sys.exit(0)
+
+    # -------------------------------------------------------------------------
+    # Initial profile creation and initialization
+    # -------------------------------------------------------------------------
+    while not os.path.isfile(SCRIPT_CONFIG):
+        welcome = f"""Welcome to {SCRIPT_NAME}!
+
+The first step is supplying a new profile, this file will contain all of your
+categorized items. It's a "profile" because you can have more than 1
+of them. They can exist anywhere too!
+
+TIP: Unless you have a very strong reason to do so, consider sticking with 1
+profile and use categories to split things out. More details on this later.
+
+By default all {SCRIPT_NAME} commands will use this profile.
+    """
+
+        print(welcome)
+        path = input(
+            f"Enter default profile path or skip to use the shown path ({DEFAULT_PROFILE}): "  # noqa: E501
+        )
+
+        if not path:
+            path = DEFAULT_PROFILE
+
+        os.makedirs(SCRIPT_CONFIG_DIR, exist_ok=True)
+        config["Settings"] = CONFIG_DEFAULTS["Settings"] | {
+            "default_profile": path
+        }
+        config["Aliases"] = CONFIG_DEFAULTS["Aliases"]
+
+        with open(SCRIPT_CONFIG, "w") as file:
+            config.write(file)
+
+        if os.path.exists(path):
+            print(f"\n{path} already exists, skipping!\n")
+            continue
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as file:
+            file.write(f"{CSV_HEADERS}\n")
+
+        success = f"""
+---
+
+Everything was set up successfully.
+
+Files of interest
+  - Config file: {SCRIPT_CONFIG} (you can manually update this file at any time)
+  - Configured default profile path: {path}
+
+Getting started
+  - Import items from bank CSV exports, GnuCash or any CSV file
+  - Alternatively, run '{SCRIPT_NAME} demo --init' to create a temp profile with demo data
+    - This will write demo data to disk to '{DEMO_PROFILE}'
+    - Rather than try to explain everything, seeing the format may be intuitive
+    - It gives you a chance to play with the tool without investing a lot of time
+
+Example commands
+  - Run '{SCRIPT_NAME} --help' to see examples of which commands you can run
+
+If you have any issues or feedback visit https://github.com/nickjj/{SCRIPT_NAME}"""  # noqa: E501
+
+        print(success)
+        sys.exit(0)
+
+    # -------------------------------------------------------------------------
+    # What command are we running?
+    # -------------------------------------------------------------------------
+    try:
+        config.read(SCRIPT_CONFIG)
+    except Exception:
+        validate_config()
+
+    args = parser.parse_args()
+
+    if args.command not in ("config", "version"):
+        validate_config()
+
+    PLUTUS_PROFILE = os.getenv(
+        "PLUTUS_PROFILE", config.get("Settings", "default_profile")
+    )
+
+    if args.command not in (
+        "config",
+        "demo",
+        "info",
+    ) and not os.path.exists(PLUTUS_PROFILE):
+        display_error(None, "MISSING_PROFILE", PLUTUS_PROFILE)
+        sys.exit(1)
+
+    match args.command:
+        case "show":
+            cmd_show(args)
+        case "insert":
+            cmd_insert(args)
+        case "edit":
+            cmd_edit(sort=args.sort)
+        case "lint":
+            cmd_lint(args)
+        case "info":
+            cmd_info(args)
+        case "demo":
+            cmd_demo(args)
+        case "config":
+            cmd_config(args)
+        case "alias":
+            cmd_alias(args)
+        case None:
+            os.system(f"{SCRIPT_PATH} --help")

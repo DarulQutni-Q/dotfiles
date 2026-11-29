@@ -1,0 +1,15 @@
+[Unit]
+Description=Rclone Google Drive Mount
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rclone mount Gdrive: /home/darulqutni/GDrive --vfs-cache-mode writes --vfs-cache-max-age 24h --vfs-cache-max-size 10G --log-file=/home/darulqutni/.config/rclone/rclone.log
+ExecStop=/usr/bin/fusermount -u /home/darulqutni/GDrive
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+

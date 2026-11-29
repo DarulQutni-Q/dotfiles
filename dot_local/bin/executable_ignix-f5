@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runner for VortexSeries IGNIX F5 / IGNIX V2 Mouse Driver
+
+APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ignix-f5"
+ASAR_PATH="$APP_DIR/app.asar"
+
+# Detect best Electron binary available
+ELECTRON_BIN=""
+for candidate in electron39 electron42 electron43 electron44 electron; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        ELECTRON_BIN="$candidate"
+        break
+    fi
+done
+
+if [ -z "$ELECTRON_BIN" ]; then
+    echo "Error: No compatible Electron binary found on system (tried electron39, electron42, electron43, electron44, electron)." >&2
+    exit 1
+fi
+
+# Enable Wayland natively if on Wayland, with auto fallback to X11/Xwayland
+EXTRA_FLAGS=()
+if [ -n "$WAYLAND_DISPLAY" ]; then
+    EXTRA_FLAGS+=("--ozone-platform-hint=auto" "--enable-features=WaylandWindowDecorations")
+fi
+
+exec "$ELECTRON_BIN" "$ASAR_PATH" "${EXTRA_FLAGS[@]}" "$@"

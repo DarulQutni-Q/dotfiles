@@ -1,0 +1,16 @@
+[Unit]
+Description=BitChord Lossless Addon Service (ReZenOnance)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/rezenonance
+ExecStart=/usr/bin/node dist/server.js
+Restart=always
+RestartSec=3
+Environment=HOST=127.0.0.1
+Environment=PORT=3500
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target

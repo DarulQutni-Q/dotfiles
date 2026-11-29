@@ -1,0 +1,3 @@
+#!/bin/sh
+export APPDIR="/home/darulqutni/.local/share/recordly"
+exec "$APPDIR/AppRun" "$@"

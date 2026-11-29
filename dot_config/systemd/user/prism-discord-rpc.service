@@ -1,0 +1,10 @@
+[Unit]
+Description=Prism Discord RPC
+After=graphical-session.target
+
+[Service]
+ExecStart=/home/darulqutni/.local/bin/prism-discord-rpc
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
