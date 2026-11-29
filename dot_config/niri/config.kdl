@@ -1,0 +1,25 @@
+include "./cfg/animation.kdl"
+
+gestures {
+    hot-corners {
+        off
+    }
+}
+// spawn-sh-at-startup "vicinae server"
+output "eDP-1" {
+    mode "1920x1200@60.002"
+
+    scale 1.0
+
+    transform "normal"
+    position x=0 y=0
+}
+include "./cfg/autostart.kdl"
+include "./cfg/keybinds.kdl"
+include "./cfg/input.kdl"
+include "./cfg/display.kdl"
+include "./cfg/layout.kdl"
+include "./cfg/rules.kdl"
+include "./cfg/misc.kdl"
+
+include "noctalia.kdl"
