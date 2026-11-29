@@ -1,0 +1,11 @@
+# These are set from the dotfriedrice-config script, update the values in that
+# file not here since they will get overwritten.
+
+XDG_DESKTOP_DIR="/home/darulqutni/tmp/desktop"
+XDG_DOCUMENTS_DIR="/home/darulqutni/docs"
+XDG_DOWNLOAD_DIR="/home/darulqutni/downloads"
+XDG_MUSIC_DIR="/home/darulqutni/media/music"
+XDG_PICTURES_DIR="/home/darulqutni/tmp/pictures"
+XDG_PUBLICSHARE_DIR="/home/darulqutni/public"
+XDG_TEMPLATES_DIR="/home/darulqutni/docs/templates"
+XDG_VIDEOS_DIR="/home/darulqutni/tmp/videos"

@@ -1,0 +1,32 @@
+#
+# ~/.bashrc
+#
+
+# If not running interactively, don't do anything
+[[ $- != *i* ]] && return
+
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+PS1='[\u@\h \W]\$ '
+
+# iNiR launcher PATH
+case ":$PATH:" in
+  *:"/home/darulqutni/.local/bin":*) ;;
+  *) export PATH="/home/darulqutni/.local/bin:$PATH" ;;
+esac
+# end iNiR launcher PATH
+
+# iNiR environment
+export INIR_VENV="/home/darulqutni/.local/state/quickshell/.venv"
+export ILLOGICAL_IMPULSE_VIRTUAL_ENV="$INIR_VENV"
+# Apply terminal color sequences (Material You from wallpaper)
+if [ -f ~/.local/state/quickshell/user/generated/terminal/sequences.txt ]; then
+  cat ~/.local/state/quickshell/user/generated/terminal/sequences.txt
+fi
+# end iNiR
+
+# PHP scan dir for user extensions (pdo_mysql, pdo_sqlite)
+export PHP_INI_SCAN_DIR=":$HOME/.config/php/conf.d"
+
+# Google Stitch API key
+[ -f ~/.shell-local ] && . ~/.shell-local
