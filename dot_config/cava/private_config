@@ -1,0 +1,27 @@
+# BEGIN inir-managed
+[general]
+framerate = 60
+sensitivity = 100
+bar_width = 2
+bar_spacing = 1
+
+[input]
+method = pipewire
+source = alsa_output.pci-0000_00_1f.3.analog-stereo.monitor
+
+[output]
+channels = stereo
+
+[color]
+theme = "noctalia"
+background = '#13140E'
+gradient = 1
+gradient_color_1 = '#AAB15A'
+gradient_color_2 = '#9AD498'
+gradient_color_3 = '#C8CA9F'
+gradient_color_4 = '#F2B9B2'
+gradient_color_5 = '#B5CCBA'
+gradient_color_6 = '#E2E98D'
+gradient_color_7 = '#B6F1B3'
+gradient_color_8 = '#B4BA63'
+# END inir-managed

@@ -29,6 +29,8 @@ if missing). Then, manually:
 ## What is tracked
 
 - Shell: fish (`config.fish`, `functions/`, `conf.d/`), `.bashrc`, `starship.toml`
+- CLI tools: fastfetch, cava, lazygit, lazydocker, mpv, zathura, wallust, zed, khal, keepassxc, swappy, shelly, gh (`config.yml` only), autostart, environment.d, nirimod (`settings.json` only), obs-studio (theme only), flags (`chrome-flags.conf`, `code-flags.conf`, `chromium-flags.conf`)
+- Themes only (config-nya hilang bareng `~/dotfriedrice`): bat, btop, fzf, walker
 - Compositor: niri (`config.kdl`, `noctalia.kdl`, `cfg/` fragments)
 - Desktop shell: Noctalia (`config.toml`, `settings.json`, `colors.json`,
   `colorschemes/`, `plugins.json`, `user-templates.toml`)
@@ -68,3 +70,7 @@ chezmoi add ~/.config/fish/config.fish   # track a changed file
 chezmoi edit ~/.config/niri/config.kdl   # edit via chezmoi
 chezmoi update    # pull latest + apply
 ```
+
+- Config yang hilang bareng `~/dotfriedrice` (symlink mati, nggak ada yang bisa di-backup): bat, btop, fzf, walker, swaylock, swayidle, mpd, rmpc, satty, git XDG config. Yang selamat cuma theme-nya.
+- vicinae, gtklock, scripts, starship dir masih symlink ke saatvik333/niri-dotfiles, sengaja nggak di-track.
+- `~/.config/gh/hosts.yml` (token GitHub) sengaja nggak di-track; cuma `config.yml` yang masuk.

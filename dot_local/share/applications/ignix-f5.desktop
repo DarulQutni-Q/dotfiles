@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=IGNIX F5
+GenericName=Mouse Driver & Configuration Tool
+Comment=Driver and configuration tool for VortexSeries IGNIX F5 / IGNIX V2 Mouse
+Exec=/home/darulqutni/.local/bin/ignix-f5 %U
+Icon=vortex-ignix
+Type=Application
+StartupNotify=true
+Categories=Settings;HardwareSettings;
+StartupWMClass=ignix-f5
+Terminal=false
+Keywords=vortex;vortexseries;ignix;f5;mouse;dpi;macro;webhid;

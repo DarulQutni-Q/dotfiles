@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=BitChord
+GenericName=Music Player
+Comment=Aesthetic YouTube Music and Spotify client
+Exec=bitchord %U
+Icon=bitchord
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=com-music-bitchord-desktop-MainKt
+Keywords=music;player;youtube;spotify;streaming;audio;
+MimeType=x-scheme-handler/bitchord;

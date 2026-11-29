@@ -1,0 +1,11 @@
+gui:
+  theme: # managed by noctalia - do not touch
+    activeBorderColor:
+      - "#ffb68e"
+      - bold
+    inactiveBorderColor:
+      - "#fab895"
+    selectedLineBgColor:
+      - "#332822"
+    optionsTextColor:
+      - "#ddc1b3"
